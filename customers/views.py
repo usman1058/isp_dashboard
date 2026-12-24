@@ -374,55 +374,102 @@ from .models import Customer
 @permission_required_with_redirect('customers.view_payment')
 def payment_status_view(request):
     today = date.today()
-    selected_month = request.GET.get('month')
+    selected_month_param = request.GET.get('month')
 
-    if selected_month:
-        year, month = map(int, selected_month.split('-'))
-    else:
-        year = today.year
-        month = today.month
+    year, month = today.year, today.month
+    if selected_month_param:
+        try:
+            parsed_month = datetime.strptime(selected_month_param, '%Y-%m').date()
+            year, month = parsed_month.year, parsed_month.month
+        except (TypeError, ValueError):
+            pass
 
-    payments_done = Payment.objects.filter(month_for__year=year, month_for__month=month)
-
-    # Map customer_id -> set of already-paid months (first day of each month)
-    paid_months = {}
-    for customer_id, paid_month in Payment.objects.values_list('customer_id', 'month_for'):
-        paid_months.setdefault(customer_id, set()).add(paid_month.replace(day=1))
-
-    customers = Customer.objects.filter(service_plan__isnull=False).select_related('service_plan')
     selected_first = date(year, month, 1)
+    next_month_start = selected_first + relativedelta(months=1)
 
-    unpaid_prepared = []
-    for customer in customers:
-        if not customer.service_installation_date:
-            continue
+    status_filter = request.GET.get('status', 'all')
+    if status_filter not in ('all', 'paid', 'unpaid'):
+        status_filter = 'all'
 
-        # Find the oldest unpaid month up to the selected month.
-        # Customers installed after the selected month get no pending month,
-        # so new connections won't show up in earlier months.
-        pending_month = None
-        current_month = customer.service_installation_date.replace(day=1)
-        customer_paid_months = paid_months.get(customer.pk, set())
-        while current_month <= selected_first:
-            if current_month not in customer_paid_months:
-                pending_month = current_month
-                break
-            current_month += relativedelta(months=1)
+    search_query = request.GET.get('q', '').strip()
 
-        if pending_month is None:
-            continue
+    valid_methods = {choice[0] for choice in Payment._meta.get_field('method').choices}
+    method_filter = request.GET.get('method', '')
+    if method_filter not in valid_methods:
+        method_filter = ''
 
-        unpaid_prepared.append({
+    # Paid customers for the selected month only.
+    payments_done = (
+        Payment.objects
+        .filter(month_for__year=year, month_for__month=month)
+        .select_related('customer', 'received_by')
+        .order_by('customer__first_name', 'customer__last_name')
+    )
+    if search_query:
+        payments_done = payments_done.filter(
+            Q(customer__username__icontains=search_query) |
+            Q(customer__first_name__icontains=search_query) |
+            Q(customer__last_name__icontains=search_query) |
+            Q(customer__phone__icontains=search_query) |
+            Q(invoice_number__icontains=search_query)
+        )
+    if method_filter:
+        payments_done = payments_done.filter(method=method_filter)
+    if status_filter == 'unpaid':
+        payments_done = Payment.objects.none()
+
+    # Unpaid customers for the selected month only:
+    # installed on or before the selected month, with no payment recorded for that month.
+    paid_customer_ids = Payment.objects.filter(
+        month_for__year=year,
+        month_for__month=month
+    ).values_list('customer_id', flat=True)
+
+    unpaid_customers = (
+        Customer.objects
+        .filter(
+            service_plan__isnull=False,
+            service_installation_date__isnull=False,
+            service_installation_date__lt=next_month_start,
+        )
+        .exclude(pk__in=paid_customer_ids)
+        .select_related('service_plan')
+        .order_by('first_name', 'last_name')
+    )
+    if search_query:
+        unpaid_customers = unpaid_customers.filter(
+            Q(username__icontains=search_query) |
+            Q(first_name__icontains=search_query) |
+            Q(last_name__icontains=search_query) |
+            Q(phone__icontains=search_query)
+        )
+    if status_filter == 'paid':
+        unpaid_customers = Customer.objects.none()
+
+    unpaid_prepared = [
+        {
             'customer': customer,
             'amount': customer.service_plan.price,
-            'month_for': pending_month,
-        })
+            'month_for': selected_first,
+        }
+        for customer in unpaid_customers
+    ]
+
+    paid_total = payments_done.aggregate(total=Sum('amount'))['total'] or 0
+    unpaid_total = sum((entry['amount'] for entry in unpaid_prepared), 0)
 
     return render(request, 'customers/payment_status.html', {
         'payments_done': payments_done,
         'unpaid_data': unpaid_prepared,
-        'month': date(year, month, 1),
-        'year': year
+        'month': selected_first,
+        'year': year,
+        'selected_month_value': selected_first.strftime('%Y-%m'),
+        'status_filter': status_filter,
+        'method_filter': method_filter,
+        'search_query': search_query,
+        'payment_methods': Payment._meta.get_field('method').choices,
+        'paid_total': paid_total,
+        'unpaid_total': unpaid_total,
     })
 
 from django.db.models.functions import TruncMonth, TruncDate
