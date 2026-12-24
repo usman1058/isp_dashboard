@@ -1,5 +1,11 @@
+import csv
 import io
-from datetime import datetime
+import json
+import zipfile
+from datetime import date, datetime, time
+from decimal import Decimal
+
+from django.contrib.auth import get_user_model
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -13,7 +19,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .models import (
-    Customer, Expense, ExpenseCategory, Payment, PaymentDue,
+    BackupSchedule, Customer, Expense, ExpenseCategory, Payment, PaymentDue,
     PaymentReminder, Reminder, ReminderSchedule, ServicePlan, WhatsAppMessage,
 )
 
@@ -428,3 +434,122 @@ def generate_pdf_backup():
     doc.build(elements)
     buffer.seek(0)
     return buffer, f'backup_{stamp}.pdf', now
+
+
+def _serialize_db_value(value):
+    """Convert a model field value into something JSON/CSV friendly."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    if isinstance(value, (int, float, str)):
+        return value
+    return str(value)
+
+
+def collect_database_tables():
+    """Collect every application table using real database table/column names.
+
+    The result is designed for restoring data: rows keep their primary keys and
+    foreign key IDs, and tables are listed in a safe insertion order.
+    """
+    from reports.models import SavedReport
+
+    models_list = [
+        get_user_model(),
+        ServicePlan,
+        Customer,
+        ExpenseCategory,
+        Expense,
+        Payment,
+        Reminder,
+        ReminderSchedule,
+        PaymentDue,
+        PaymentReminder,
+        WhatsAppMessage,
+        BackupSchedule,
+        SavedReport,
+    ]
+
+    table_order = []
+    tables = {}
+    for model in models_list:
+        db_table = model._meta.db_table
+        fields = list(model._meta.concrete_fields)
+        columns = [field.column for field in fields]
+        rows = []
+        for obj in model._default_manager.all().order_by('pk'):
+            rows.append({
+                field.column: _serialize_db_value(getattr(obj, field.attname))
+                for field in fields
+            })
+        table_order.append(db_table)
+        tables[db_table] = {
+            'model': f'{model._meta.app_label}.{model._meta.model_name}',
+            'columns': columns,
+            'row_count': len(rows),
+            'rows': rows,
+        }
+
+    now = datetime.now()
+    payload = {
+        'format': 'ssisp-backup',
+        'version': 1,
+        'exported_at': now.isoformat(),
+        'notes': (
+            'Database-ready backup. Each key under "tables" is the database '
+            'table name and each row contains the actual column names.'
+        ),
+        'table_order': table_order,
+        'tables': tables,
+    }
+    return payload, now
+
+
+def generate_json_backup():
+    payload, now = collect_database_tables()
+    stamp = now.strftime('%Y%m%d_%H%M%S')
+    data = json.dumps(payload, indent=2, ensure_ascii=False).encode('utf-8')
+    return io.BytesIO(data), f'backup_{stamp}.json', now
+
+
+def generate_csv_backup():
+    """Return a zip containing one CSV file per database table."""
+    payload, now = collect_database_tables()
+    stamp = now.strftime('%Y%m%d_%H%M%S')
+    buffer = io.BytesIO()
+
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for db_table in payload['table_order']:
+            section = payload['tables'][db_table]
+            columns = section['columns']
+            csv_buffer = io.StringIO()
+            writer = csv.writer(csv_buffer, lineterminator='\n')
+            writer.writerow(columns)
+            for row in section['rows']:
+                writer.writerow([
+                    '' if row[column] is None else row[column]
+                    for column in columns
+                ])
+            archive.writestr(
+                f'backup_{stamp}/{db_table}.csv',
+                csv_buffer.getvalue().encode('utf-8-sig'),
+            )
+        archive.writestr(
+            f'backup_{stamp}/README.txt',
+            (
+                'SSISP CSV Backup\n'
+                f'Generated: {now.isoformat()}\n\n'
+                'Each .csv file contains one database table (named after the '
+                'database table) with its actual column names.\n'
+            ).encode('utf-8'),
+        )
+
+    buffer.seek(0)
+    return buffer, f'backup_csv_{stamp}.zip', now

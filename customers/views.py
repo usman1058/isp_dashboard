@@ -1016,6 +1016,7 @@ from django.conf import settings
 from django.http import FileResponse, HttpResponse
 from django.utils.timezone import now
 
+@login_required
 def download_latest_db(request):
     # Absolute path to your SQLite DB
     db_path = os.path.join(settings.BASE_DIR, 'db.sqlite3')
@@ -1027,6 +1028,7 @@ def download_latest_db(request):
     filename = f"db_backup_{now().strftime('%Y%m%d_%H%M%S')}.sqlite3"
 
     response = FileResponse(open(db_path, 'rb'), as_attachment=True, filename=filename)
+    response.set_cookie('backup_downloaded', '1', max_age=120, path='/')
     return response
 
 
@@ -1034,10 +1036,11 @@ from django.utils import timezone
 
 @login_required
 def create_backup(request):
-    """Create a data backup in the format chosen by the customer (Excel/PDF/Monthly)."""
+    """Create a data backup in the format chosen by the customer (Excel/PDF/JSON/CSV/Monthly)."""
     from .backup_service import (
-        generate_excel_backup, generate_pdf_backup,
-        generate_monthly_report_excel, generate_monthly_report_pdf
+        generate_csv_backup, generate_excel_backup, generate_json_backup,
+        generate_pdf_backup, generate_monthly_report_excel,
+        generate_monthly_report_pdf
     )
 
     fmt = request.GET.get('format')
@@ -1055,6 +1058,20 @@ def create_backup(request):
     if fmt == 'pdf':
         buffer, filename, _ = generate_pdf_backup()
         response = HttpResponse(buffer, content_type='application/pdf')
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        response.set_cookie('backup_downloaded', '1', max_age=120, path='/')
+        return response
+
+    if fmt == 'json':
+        buffer, filename, _ = generate_json_backup()
+        response = HttpResponse(buffer.getvalue(), content_type='application/json')
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        response.set_cookie('backup_downloaded', '1', max_age=120, path='/')
+        return response
+
+    if fmt == 'csv':
+        buffer, filename, _ = generate_csv_backup()
+        response = HttpResponse(buffer.getvalue(), content_type='application/zip')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         response.set_cookie('backup_downloaded', '1', max_age=120, path='/')
         return response
@@ -1094,12 +1111,77 @@ def create_backup(request):
         (5, 'May'), (6, 'June'), (7, 'July'), (8, 'August'),
         (9, 'September'), (10, 'October'), (11, 'November'), (12, 'December'),
     ]
+    schedule = BackupSchedule.get_solo()
     return render(request, 'customers/backup.html', {
         'year_range': year_range,
         'months': months,
         'current_year': now.year,
         'current_month': now.month,
+        'schedule': schedule,
     })
+
+
+@login_required
+def save_backup_schedule(request):
+    if not request.user.is_superuser:
+        messages.error(request, "You don't have permission to change the backup schedule.")
+        return redirect('dashboard')
+
+    if request.method != 'POST':
+        return redirect('create_backup')
+
+    time_str = (request.POST.get('reminder_time') or '00:00').strip()
+    try:
+        reminder_time = datetime.strptime(time_str, '%H:%M').time()
+    except ValueError:
+        messages.error(request, 'Invalid time. Please use HH:MM format.')
+        return redirect('create_backup')
+
+    enabled = request.POST.get('enabled') in ('on', 'true', '1', 'yes')
+    schedule = BackupSchedule.get_solo()
+    schedule.reminder_time = reminder_time
+    schedule.enabled = enabled
+    schedule.save()
+    messages.success(
+        request,
+        f"Backup reminder {'enabled' if enabled else 'disabled'}"
+        f"{' for ' + reminder_time.strftime('%I:%M %p') if enabled else ''}."
+    )
+    return redirect('create_backup')
+
+
+@login_required
+def backup_reminder_status(request):
+    if not request.user.is_superuser:
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    schedule = BackupSchedule.get_solo()
+    return JsonResponse({
+        'enabled': schedule.enabled,
+        'time': schedule.reminder_time.strftime('%H:%M'),
+        'last_prompted_on': (
+            schedule.last_prompted_on.isoformat()
+            if schedule.last_prompted_on else None
+        ),
+    })
+
+
+@login_required
+def acknowledge_backup_reminder(request):
+    if not request.user.is_superuser:
+        return JsonResponse({'error': 'Permission denied'}, status=403)
+    if request.method != 'POST':
+        return JsonResponse({'error': 'POST required'}, status=405)
+
+    date_str = (request.POST.get('date') or '').strip()
+    try:
+        prompted_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+    except ValueError:
+        return JsonResponse({'error': 'Invalid date'}, status=400)
+
+    schedule = BackupSchedule.get_solo()
+    schedule.last_prompted_on = prompted_date
+    schedule.save()
+    return JsonResponse({'success': True, 'last_prompted_on': prompted_date.isoformat()})
 
 
 from django.shortcuts import render, get_object_or_404, redirect

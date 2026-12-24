@@ -1,4 +1,4 @@
-from datetime import date, timezone
+from datetime import date, time as dt_time, timezone
 from django.db import models
 from django.contrib.auth.models import User
 from django.core.validators import MinValueValidator
@@ -319,4 +319,24 @@ class WhatsAppMessage(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
     whatsapp_id = models.CharField(max_length=100, blank=True, null=True)  # WhatsApp's message ID
     error = models.TextField(blank=True, null=True)
+
+
+class BackupSchedule(models.Model):
+    """Singleton-style schedule for the in-app backup reminder popup."""
+    enabled = models.BooleanField(default=True)
+    reminder_time = models.TimeField(default=dt_time(0, 0))
+    last_prompted_on = models.DateField(blank=True, null=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Backup Reminder Schedule'
+        verbose_name_plural = 'Backup Reminder Schedule'
+
+    def __str__(self):
+        return f"Backup reminder at {self.reminder_time.strftime('%H:%M')} ({'enabled' if self.enabled else 'disabled'})"
+
+    @classmethod
+    def get_solo(cls):
+        schedule, _ = cls.objects.get_or_create(pk=1)
+        return schedule
 

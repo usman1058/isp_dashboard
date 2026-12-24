@@ -1058,6 +1058,103 @@ function showToast(message, type = 'success') {
     </script>
 
 
+    {% if request.user.is_superuser %}
+    <script>
+        (function () {
+            const statusUrl = "{% url 'backup_reminder_status' %}";
+            const ackUrl = "{% url 'backup_reminder_ack' %}";
+            const backupUrl = "{% url 'create_backup' %}";
+            let shownForDate = null;
+            let checking = false;
+
+            function localDateString(d) {
+                const y = d.getFullYear();
+                const m = String(d.getMonth() + 1).padStart(2, '0');
+                const day = String(d.getDate()).padStart(2, '0');
+                return `${y}-${m}-${day}`;
+            }
+
+            function getCsrfToken() {
+                const input = document.querySelector('[name=csrfmiddlewaretoken]');
+                if (input && input.value) return input.value;
+                const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+                return match ? decodeURIComponent(match[1]) : '';
+            }
+
+            function showBackupReminderPopup(scheduleTime) {
+                Swal.fire({
+                    title: 'Backup Reminder',
+                    html: `<div class="text-start">
+                        <p class="mb-2">It's time to keep a backup of your data (scheduled for <strong>${scheduleTime}</strong>).</p>
+                        <p class="small text-muted mb-0">Keep a JSON, CSV, Excel, PDF or full database copy safe so you can restore your data if needed.</p>
+                    </div>`,
+                    icon: 'warning',
+                    showDenyButton: true,
+                    showCancelButton: true,
+                    confirmButtonText: '<i class="bi bi-download me-1"></i> Download JSON',
+                    denyButtonText: '<i class="bi bi-download me-1"></i> Download CSV',
+                    cancelButtonText: 'Later',
+                    confirmButtonColor: '#0d6efd',
+                    denyButtonColor: '#0dcaf0',
+                    cancelButtonColor: '#6c757d'
+                }).then((result) => {
+                    if (result.isConfirmed) {
+                        window.location.href = backupUrl + '?format=json';
+                    } else if (result.isDenied) {
+                        window.location.href = backupUrl + '?format=csv';
+                    }
+                });
+            }
+
+            async function checkBackupReminder() {
+                if (checking || typeof Swal === 'undefined') return;
+                checking = true;
+                try {
+                    const response = await fetch(statusUrl, {
+                        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                        cache: 'no-store'
+                    });
+                    if (!response.ok) return;
+                    const data = await response.json();
+                    if (!data.enabled || !data.time) return;
+
+                    const now = new Date();
+                    const today = localDateString(now);
+                    if (shownForDate === today || data.last_prompted_on === today) return;
+
+                    const parts = data.time.split(':');
+                    const dueMinutes = (parseInt(parts[0], 10) * 60) + parseInt(parts[1], 10);
+                    const nowMinutes = (now.getHours() * 60) + now.getMinutes();
+                    if (nowMinutes < dueMinutes) return;
+
+                    shownForDate = today;
+                    fetch(ackUrl, {
+                        method: 'POST',
+                        headers: {
+                            'X-CSRFToken': getCsrfToken(),
+                            'Content-Type': 'application/x-www-form-urlencoded'
+                        },
+                        body: 'date=' + encodeURIComponent(today)
+                    }).catch(() => {});
+                    showBackupReminderPopup(data.time);
+                } catch (error) {
+                    console.error('Backup reminder check failed:', error);
+                } finally {
+                    checking = false;
+                }
+            }
+
+            document.addEventListener('DOMContentLoaded', function () {
+                checkBackupReminder();
+                setInterval(checkBackupReminder, 30000);
+            });
+            document.addEventListener('visibilitychange', function () {
+                if (!document.hidden) checkBackupReminder();
+            });
+        })();
+    </script>
+    {% endif %}
+
     {% block extra_js %}{% endblock %}
 </body>
 
